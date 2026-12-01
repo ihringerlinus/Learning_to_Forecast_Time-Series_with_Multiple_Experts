@@ -56,6 +56,7 @@ sys.path.insert(0, str(SRC_DIR))
 from pipeline import common as C                 # noqa: E402  gemeinsamer Code mit den Notebooks
 from pipeline import experts as EX               # noqa: E402
 from pipeline import live as LV                  # noqa: E402
+from results_view import results_view           # noqa: E402  Tab «Strom & Wind» (Forschungsergebnisse)
 
 SYMBOLS = {"BTCUSDT": "Bitcoin", "ETHUSDT": "Ethereum", "SOLUSDT": "Solana"}
 HORIZONS = C.HORIZONS
@@ -1003,13 +1004,15 @@ def main():
         if kind != "info":
             getattr(st, kind)(msg)
 
-    tabs = st.tabs(list(SYMBOLS.values()) + ["Logbuch", "Methode"])
+    tabs = st.tabs(list(SYMBOLS.values()) + ["Logbuch", "Strom & Wind", "Methode"])
     for tab, sym in zip(tabs, SYMBOLS):
         with tab:
             coin_view(sym, log, plog)
     with tabs[len(SYMBOLS)]:
         logbook_view(log)
     with tabs[len(SYMBOLS) + 1]:
+        results_view()
+    with tabs[len(SYMBOLS) + 2]:
         method_view()
 
 

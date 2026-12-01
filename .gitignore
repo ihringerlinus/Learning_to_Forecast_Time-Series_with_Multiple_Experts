@@ -18,3 +18,6 @@ Thumbs.db
 # abgeleitete Ergebnisse der Pipeline (in Sekunden bis Minuten neu erzeugt)
 src/results/panels/
 src/results/forecasts/
+
+# Praesentationsvideo (Scripts + gerenderte MP4s, nur lokal)
+video/

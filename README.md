@@ -1,10 +1,10 @@
 # Learning to Forecast Time Series with Multiple Experts
 
-Bachelorprojekt (HSG). Mehrere Prognosemodelle ("Experten") sagen eine Zeitreihe voraus: die stündliche Volatilität von Kryptowährungen, Gold und EUR/USD, die stündliche Stromlast europäischer Länder und (in Arbeit) die Windstromerzeugung. Ein kleines neuronales Netz (das **Gate**) lernt, wie stark es jedem Experten je nach Situation vertrauen soll, und kombiniert ihre Prognosen.
+Bachelorprojekt (HSG). Mehrere Prognosemodelle ("Experten") sagen eine Zeitreihe voraus: die stündliche Volatilität von Kryptowährungen, Gold und EUR/USD, die stündliche Stromlast europäischer Länder und die Windstromerzeugung. Ein kleines neuronales Netz (das **Gate**) lernt, wie stark es jedem Experten je nach Situation vertrauen soll, und kombiniert ihre Prognosen.
 
 **Forschungsfrage:** Ist eine gelernte, situationsabhängige Kombination von Experten (Foundation Models und klassische Modelle) besser als das beste Einzelmodell oder feste Gewichte? Und wovon hängt das ab?
 
-**Kernergebnis (Stand Nov. 2026, Abschnitt 16):** Ob Kombinieren etwas bringt, hängt davon ab, wie ähnlich die Fehler der Foundation Models sind. Bei der Volatilität korrelieren ihre Fehler zu 0.93–0.98: Keine gelernte Kombination schlägt das beste Einzelmodell oder gleiche Gewichte signifikant (Forecast Combination Puzzle). Bei der Stromlast korrelieren sie nur zu 0.55–0.85: Gelernte Gewichte sind 2–12 % besser als das beste Einzelmodell, signifikant. Über alle Serien ist die Rangkorrelation zwischen Fehlerkorrelation und Kombinationsgewinn −0.76.
+**Kernergebnis (Stand Nov. 2026, Abschnitt 16):** Ob Kombinieren etwas bringt, hängt davon ab, wie ähnlich die Fehler der Foundation Models sind. Bei der Volatilität korrelieren ihre Fehler zu 0.93–0.98: Keine gelernte Kombination schlägt das beste Einzelmodell oder gleiche Gewichte signifikant (Forecast Combination Puzzle). Bei der Stromlast korrelieren sie nur zu 0.55–0.85: Gelernte Gewichte sind 2–12 % besser als das beste Einzelmodell, signifikant. Windstrom liegt dazwischen: eine Stunde voraus (Korrelation 0.78–0.93) bringt Kombinieren signifikante 1.5 %, einen Tag voraus (0.98) nichts. Über alle 30 Serie-Horizont-Paare ist die Rangkorrelation zwischen Fehlerkorrelation und Kombinationsgewinn −0.82.
 
 ---
 
@@ -32,7 +32,48 @@ Bachelorprojekt (HSG). Mehrere Prognosemodelle ("Experten") sagen eine Zeitreihe
 
 ## 1. Überblick
 
-Die **Hauptpipeline** besteht aus fünf Notebooks, eines pro Data-Science-Schritt. Sie tauschen ihre Ergebnisse über Dateien aus:
+### Projektlandkarte
+
+Das Projekt besteht aus **zwei Experimenten** und einer **Synthese**. Gemeinsam ist nur der Code in `src/pipeline/`, nicht die Daten.
+
+```
+                       src/pipeline/   (gemeinsamer Code für alle Notebooks und die App)
+               common · experts · features · combine   (+ exo, live nur für 01–05 und App)
+                                          │
+      ┌───────────────────┬───────────────┼───────────────┬───────────────┐
+      ▼                   ▼               ▼               ▼               │
+  01–05               06              07              09                  │
+  BTC/ETH/SOL         PAXG/EUR/       Strom           Wind                │
+  Volatilität         XRP/BNB         DE/FR/IT/ES     DE/FR/ES/PL         │
+  (binance_1h)        Volatilität     (strom_1h)      (wind_1h)           │
+                      (binance_1h_neu)                                    │
+  5 Notebooks,        je 1 Notebook, das alles selbst macht:              │
+  1 Schritt pro NB    Daten → Experten (GPU-Cache) → Panel → Gates         │
+                      im Walk-Forward → DM-Tests → Oracle                 │
+  25 Features         nur Zeitreihe: raw_0..23 + disagree                 │
+  (Kalender, Volumen,     │               │               │               │
+   DVOL, Märkte)          ▼               ▼               ▼               │
+      │              06_res.parquet  07_res.parquet  09_res.parquet       │
+      │                   └───────────────┴───────────────┴──────────►  08  Synthese:
+      └──────────────────────────────────────────────────────────────►      Fehlerkorrelation
+                                                    (liest Expertenprognosen)  vs. Kombinationsgewinn
+```
+
+| Teil | Rolle in der Arbeit | Daten | Features des Gates |
+|---|---|---|---|
+| **01–05** | Vorstudie: ausgebautes Gate mit reichen Features auf Krypto. Ergebnis: Features und Gate bringen kaum etwas. | eigene (`binance_1h`) | 25 krypto-spezifische Features (Abschnitt 8) |
+| **06, 07, 09** | Hauptexperiment: dasselbe schlanke Verfahren in drei Domänen, vier FMs | jedes Notebook lädt seine eigenen | nur die Zeitreihe selbst (Abschnitt 11) |
+| **08** | Synthese: Warum klappt Kombinieren mal und mal nicht? Trainiert selbst nichts. | liest die Prognosen und `0X_res` von 01–09 | – |
+
+**Wichtig:**
+- **06, 07 und 09 hängen nicht von 01–05 ab.** Auch 06 lädt seine Binance-Daten selbst (andere Symbole).
+- **Die Features aus 03 gelten nur für 01–05.** DVOL, Handelsvolumen oder VIX gibt es für Strom und Wind nicht.
+- **Ein Gate pro Datensatz, Horizont, Pool und Monat.** Innerhalb eines Datensatzes teilen sich alle Serien ein Gate (z.B. ein Gate für DE, FR, IT und ES zusammen). Zwischen den Domänen wird nichts geteilt.
+- **Expertenprognosen kommen von der GPU:** Die Foundation Models laufen auf Kaggle/Colab. Ihre Prognosen liegen dann als Cache in `results/forecasts/<DATASET>/`, jedes Notebook liest nur seinen eigenen Ordner.
+
+### Pipeline 01–05 (BTC/ETH/SOL)
+
+Die **Pipeline 01–05** besteht aus fünf Notebooks, eines pro Data-Science-Schritt. Sie tauschen ihre Ergebnisse über Dateien aus:
 
 ```
 01_daten        Binance oder synthetische Daten ──► stündliche RV pro Serie      data/<DATASET>.json
@@ -49,7 +90,7 @@ Dazu kommen vier **eigenständige Notebooks** für den Domänenvergleich (Abschn
 06_new_models_and_TS   Volatilität: PAXG (Gold), EUR/USDT, XRP, BNB; neu TiRex und FlowState
 07_electricity         Stromlast DE/FR/IT/ES (Energy-Charts); klassisch SNaive und SeasReg
 08_correlation_vs_win  Analyse über alle Datensätze: Fehlerkorrelation vs. Kombinationsgewinn
-09_wind                Windstrom onshore DE/FR/ES/PL (noch nicht gerechnet)
+09_wind                Windstrom onshore DE/FR/ES/PL
 ```
 
 **Datenquelle austauschbar:** `01_daten` schreibt echte (`binance_1h`) oder synthetische Daten (`syn_<Szenario>_s<Seed>`) in dasselbe Format. Die Notebooks 02–05 brauchen nur `DATASET = "..."` in der ersten Zelle. Der frühere Tagesdatensatz `binance` (5-Min-Kerzen, h = 1/5 Tage) liegt noch an den alten Orten (`data/<COIN>_daily.parquet`, `results/<COIN>__<MODELL>.parquet`, `results/runs/binance_walkforward/`).
@@ -76,6 +117,7 @@ Die früheren Notebooks liegen unverändert in `src/archiv/` (siehe Abschnitt 2)
 ├── prognose.png                  Plot aus einem frühen Prototyp (Chronos-2 + Toto, S&P 500)
 ├── app/
 │   ├── app.py                    Live-Prognose-App (Streamlit), siehe Abschnitt 14
+│   ├── results_view.py           Tab «Strom & Wind»: Forschungsergebnisse 07/09 (keine Live-Prognose)
 │   └── .streamlit/config.toml    Farben und Darstellung der App
 ├── reports/
 │   └── zwischenstand.html        Zwischenbericht mit Grafiken und Ergebnissen (Stand Tagesdaten)
@@ -89,7 +131,7 @@ Die früheren Notebooks liegen unverändert in `src/archiv/` (siehe Abschnitt 2)
     ├── 06_new_models_and_TS.ipynb  Volatilität neuer Serien, TiRex und FlowState (Abschnitt 11)
     ├── 07_electricity.ipynb      Stromlast als zweite Domäne (Abschnitt 11)
     ├── 08_correlation_vs_win.ipynb  Fehlerkorrelation vs. Kombinationsgewinn über alle Datensätze
-    ├── 09_wind.ipynb             Windstrom als dritte Domäne (vorbereitet, noch nicht gerechnet)
+    ├── 09_wind.ipynb             Windstrom als dritte Domäne
     ├── pipeline/                 gemeinsamer Code von Notebooks und App
     │   ├── common.py             Quantile, Horizonte, Schätzfenster, cap_quantiles (gilt für Notebooks und App)
     │   ├── experts.py            alle Experten (02)
@@ -416,6 +458,8 @@ Die Kombination ist ein eigener Wert, nicht einfach das beste Modell. Sie liegt 
 
 ### Die Features (Input des Gates)
 
+> **Gilt nur für 01–05 (`binance_1h`).** Die Domänen-Notebooks 06, 07 und 09 nutzen keine dieser Features, sondern nur `raw_0..23` (letzte 24 Werte der Reihe) und `disagree` (Abschnitt 11).
+
 Die Features sind in **Gruppen** organisiert, die in `03_features` (`GROUPS`) einzeln an- und abgeschaltet werden können. Aktuell (`binance_1h`, Pool Chronos + TimesFM) sind es 6 Marktzustand + 1 Uneinigkeit + 2 jüngste Fehler + 7 Kalender + 3 Volumen + 3 DVOL + 3 Märkte = **25 Features**. Mit dem früheren 4er-Pool auf Tagesdaten waren es 16, mit `LEGACY = True` exakt die früheren 14.
 
 Die Fenster der Features sind in Tagen definiert und werden bei Stundendaten mit 24 multipliziert (z.B. $RV^{(22)}$ = Mittel der letzten 22 · 24 Stunden).
@@ -589,7 +633,7 @@ Prüft, ob sich ein Gate überhaupt lohnen kann:
 Das Betreuer-Feedback (neuer Datensatz, weitere Foundation Models, kein Feature Engineering, Forecast Combination Puzzle als mögliches Finding) führte zu vier eigenständigen Notebooks. Gemeinsam ist allen:
 
 - **Gleiche Perioden** wie 04: Ursprünge ab 01.01.2025, Auswertung Nov. 2025 – Feb. 2026 im monatlichen Walk-Forward, λ auf den letzten 90 Tagen vor dem Testmonat, Testperiode ab März 2026 gesperrt (Daten werden nur bis 28.02.2026 geladen).
-- **Gleiches Gate, ohne Feature Engineering:** Features sind nur die letzten 24 normierten log-Werte der Reihe (`raw_*`) und die Uneinigkeit der Experten.
+- **Gleiches Gate, ohne Feature Engineering:** Features sind nur die letzten 24 normierten log-Werte der Reihe (`raw_*`) und die Uneinigkeit der Experten. Ein Gate pro Datensatz, Horizont, Pool und Monat, gemeinsam für alle Serien des Datensatzes.
 - **Pools:** "2 FMs (alt)" (Chronos, TimesFM), "4 FMs" (+ TiRex, FlowState) und "4 FMs + klassisch" (+ HAR/GARCH bzw. SNaive/SeasReg).
 - **Methoden:** Gleichgewicht, Auswahl (bester Experte im Training), Statisch, Gate linear, Gate linear [nur disagree], Gate MLP.
 - **Ablauf:** Expertenprognosen auf Kaggle (GPU T4, Internet an, "Save & Run All") oder Colab rechnen, das Ergebnis-ZIP lokal in `src/` entpacken. Lokal setzt `ONLY_CACHE` automatisch auf nur Cache, die Gates laufen auf der CPU. Ergebnisse: `results/forecasts/0X_res.parquet` (Prognosen aller Methoden) und `0X_wts.parquet` (Gewichte). Zum Neurechnen der Gates diese beiden Dateien löschen.
@@ -598,16 +642,25 @@ Das Betreuer-Feedback (neuer Datensatz, weitere Foundation Models, kein Feature 
 |---|---|---|---|---|---|
 | `06_new_models_and_TS` | `binance_1h_neu` | PAXGUSDT (Gold), EURUSDT, XRPUSDT, BNBUSDT; stündliche RV aus 1-Min-Kerzen, 07/2024 – 02/2026 | RW, HAR, GARCH, 4 FMs | QLIKE + Pinball | QLIKE |
 | `07_electricity` | `strom_1h` | Netzlast DE, FR, IT, ES (Energy-Charts-API, Fraunhofer ISE, CC BY 4.0), 15 Min → stündlich, 07/2024 – 02/2026 | RW, SNaive, SeasReg, 4 FMs | quadrierter Fehler / Niveau + Pinball | MAPE |
-| `08_correlation_vs_win` | alle drei Volatilitäts- und Stromdatensätze | – | nur die 4 FMs | – | – |
+| `08_correlation_vs_win` | alle vier Datensätze (2× Volatilität, Strom, Wind) | – | nur die 4 FMs | – | QLIKE / MAPE / sMAE |
 | `09_wind` | `wind_1h` | Windstrom onshore DE, FR, ES, PL (Energy-Charts) | RW, SNaive, SeasReg, 4 FMs | wie 07 | sMAE = \|y − ŷ\| / mittleres Niveau |
 
-**Warum Strom und Wind?** Gesucht sind Domänen mit anderer Fehlerstruktur der Foundation Models. Stromlast ist stark saisonal (Tag, Woche) und gut vorhersagbar; die FMs machen dort deutlich verschiedenere Fehler als bei der Volatilität. Wind soll dazwischen liegen: wetterbedingt, aber mit Persistenz und Tagesgang. Temperatur wurde verworfen (negative Werte, kein Log, MAPE sinnlos). Für Wind wird Italien durch Polen ersetzt (wenig Onshore-Wind in Italien), und statt MAPE gilt der skalierte MAE, weil die Erzeugung in windstillen Stunden nahe 0 liegen kann.
+**Warum Strom und Wind?** Gesucht sind Domänen mit anderer Fehlerstruktur der Foundation Models. Stromlast ist stark saisonal (Tag, Woche) und gut vorhersagbar; die FMs machen dort deutlich verschiedenere Fehler als bei der Volatilität. Wind sollte dazwischen liegen: wetterbedingt, aber mit Persistenz und Tagesgang. Das Ergebnis bestätigt das für h=1 (Korrelation 0.78–0.93); bei h=24 verhält sich Wind wie Volatilität (0.98), weil ohne Wetterdaten niemand das Wetter von morgen kennt. Temperatur wurde verworfen (negative Werte, kein Log, MAPE sinnlos). Für Wind wird Italien durch Polen ersetzt (wenig Onshore-Wind in Italien), und statt MAPE gilt der skalierte MAE, weil die Erzeugung in windstillen Stunden nahe 0 liegen kann.
+
+**Warum kein Feature Engineering in 06–09?** Die Krypto-Features aus 03 (DVOL, Volumen, VIX, S&P) gibt es für Strom und Wind nicht. Domänenspezifische Features wären möglich (Temperatur und Feiertage für die Last, Wettervorhersagen für Wind), werden aber bewusst weggelassen:
+
+- **Andere Frage:** Mit Wetterdaten würde das Gate selbst prognostizieren statt nur zu gewichten, denn die FMs sehen diese Information nicht. Ein Gewinn liesse sich dann nicht mehr dem Kombinieren zuordnen.
+- **Vergleichbarkeit:** 08 vergleicht die Domänen. Das geht nur, wenn überall dasselbe Verfahren mit denselben Features läuft.
+- **Betreuer-Feedback und FM-Idee:** nur die Zeitreihe, wie bei den Foundation Models selbst. So lässt sich das Verfahren auf jede neue Reihe anwenden.
+- **Vorstudie 01–05:** Auch bei Krypto hat das Gate mit 25 Features gleiche Gewichte nicht signifikant geschlagen.
+
+Domänenspezifische Features sind eine mögliche Erweiterung, verschieben die Frage aber von "Kombination" zu "Prognose mit Zusatzinformation".
 
 **Was 08 berechnet** (alle Volatilitätsanalysen mit `cap_quantiles`):
 
 1. **Fehlerkorrelation vs. Kombinationsgewinn:** pro Serie und Horizont die mittlere paarweise Korrelation der Log-Fehler der FMs und der Gewinn optimaler fester Gewichte gegenüber dem besten FM (bewusst ex post, als Obergrenze). Grafik `results/korrelation_vs_gewinn.png`.
-2. **Out-of-sample vs. Obergrenze:** wie viel von dieser Obergrenze die Walk-Forward-Methoden aus 06 und 07 tatsächlich erreichen (`results/oos_vs_obergrenze.png`).
-3. **Robustheit Strom:** mit und ohne Feiertage (24.12.–06.01.).
+2. **Out-of-sample vs. Obergrenze:** wie viel von dieser Obergrenze die Walk-Forward-Methoden aus 06, 07 und 09 tatsächlich erreichen (`results/oos_vs_obergrenze.png`).
+3. **Robustheit:** Strom mit und ohne Feiertage (24.12.–06.01.), Wind pro Land und gepoolt.
 4. **Zerlegung des Fehlers** in einen gemeinsamen Teil (Fehler des FM-Mittels) und einen modellspezifischen Teil (Abweichung jedes FMs vom Mittel). Kombinieren kann nur den modellspezifischen Teil verkleinern.
 5. **Haupttest:** Gate linear vs. Auswahl, Diebold-Mariano, Holm-korrigiert über Domänen und Horizonte; dazu Ablationen Gate vs. Statisch und Statisch vs. Auswahl.
 6. **Diagnosen:** Werden die Trainings-Losses von wenigen Stunden dominiert? Wie extrem sind die Quantile der FMs (führte zu `cap_quantiles`)?
@@ -771,6 +824,7 @@ Beim ersten Klick werden die Foundation Models geladen und die Experten für die
 |---|---|
 | Bitcoin / Ethereum / Solana | zuletzt gemessene Vola, Prognose 1 und 5 Tage voraus mit 90-%-Bereich, Verlauf der letzten 90 Tage; Schlusskurs und Kursspanne mit Kursverlauf; Vergleich aller Modelle; darunter separat «Gate (parallel)» mit seinen heutigen Gewichten und «Neu, nur live: t0 und Timestral» |
 | Logbuch | alle gespeicherten Vola-Prognosen und Kursspannen; sobald der Zieltag vorbei ist, mit tatsächlichem Wert, QLIKE und Trefferquote im 90-%-Bereich; für das Gate und für t0, Timestral und die zweite Kombination je ein Vergleich auf denselben Tagen |
+| Strom & Wind | **reine Ergebnis-Ansicht, keine Live-Prognose** (Modul `app/results_view.py`): fertige Walk-Forward-Ergebnisse aus `07_electricity` und `09_wind` im Eval-Zeitraum Nov. 2025–Feb. 2026. Wahl von Domäne (Strom, Wind, Vergleich), Horizont, Land und Pool. Kacheln «Statisch» und «Gate linear» vs. «Auswahl» mit DM-Test; Fehler je Methode (Strom MAPE, Wind sMAE, Tabelle mit DM-Tests); Gewichte von «Statisch» je Walk-Forward-Monat; Wochenverlauf gemessen vs. Kombination vs. bestes FM. «Vergleich»: Streudiagramm Fehlerkorrelation der FMs vs. möglicher Gewinn fester Gewichte (Strom, Wind, Volatilität aus 06; Pool 4 FMs) mit Fehlerzerlegung wie in 08. Braucht die lokalen (gitignored) Dateien `src/results/forecasts/07_res/07_wts/09_res/09_wts.parquet` (für den Vergleich zusätzlich `06_res.parquet`), sonst erscheint ein Hinweis. |
 | Methode | Erklärung des monatlichen Trainings und eine Tabelle aller Monatsmodelle (trainiert bis, Zeilen, λ des Gates, Gewichte von «Statisch») |
 
 Angezeigt wird die **annualisierte Volatilität** $\sqrt{365 \cdot RV}$ in Prozent, weil sie leichter zu lesen ist als die RV.
@@ -906,18 +960,34 @@ Alle Zahlen: Walk-Forward mit monatlichem Neutraining, ausgewertet Nov. 2025 –
 |---|---|---|---|---|
 | Volatilität (7 Serien) | 0.93 – 0.98 | 0 – 1.7 % | 58–60 % (h=1) / 81–84 % (h=24) | 2 – 5 % |
 | Stromlast (4 Länder) | 0.55 – 0.85 | 1.4 – 11.6 % | 1 % / 5 % | 20 – 32 % |
+| Windstrom (4 Länder), h=1 | 0.78 – 0.93 | 1.1 – 3.4 % | 6.5 % | 11 % |
+| Windstrom (4 Länder), h=24 | 0.98 – 0.99 | 0.1 – 0.5 % | 66 % | 2 % |
 
-- **Rangkorrelation** zwischen Fehlerkorrelation und Kombinationsgewinn über alle 22 Serie-Horizont-Paare: **−0.76**.
+- **Rangkorrelation** zwischen Fehlerkorrelation und Kombinationsgewinn über alle 30 Serie-Horizont-Paare: **−0.82** (p < 10⁻⁷; ohne Wind −0.77 über 22 Paare).
+- **Wind ist der stärkste Beleg für den Mechanismus:** Innerhalb derselben Domäne liegt h=1 im Mittelfeld (wie erwartet zwischen Strom und Volatilität), h=24 dagegen genau bei der Volatilität. Der Gewinn folgt der Fehlerkorrelation, nicht der Domäne.
 - Bei der Volatilität liegen alle FMs fast immer gleichzeitig und in dieselbe Richtung daneben. Kombinieren kann nur den modellspezifischen Teil des Fehlers verkleinern, und der ist dort winzig. Die FMs sind sich zwar in absoluten Zahlen *uneiniger* als beim Strom (8–19 % vs. 0.7–2.5 %), aber der gemeinsame Fehler ist um ein Vielfaches grösser.
 - **Haupttest** (Gate linear vs. Auswahl = bester Experte im Training, Pool 4 FMs, Holm-korrigiert):
 
 | | h=1 | h=24 |
 |---|---|---|
-| Strom | **−11.8 %** (p_Holm < 0.001) | **−2.4 %** (p_Holm = 0.024) |
-| Volatilität | −2.4 % (p_Holm = 0.148) | +0.6 % (p_Holm = 0.744) |
+| Strom | **−11.8 %** (p_Holm < 0.001) | **−2.4 %** (p_Holm = 0.033) |
+| Wind (sMAE) | **−1.4 %** (p_Holm < 0.001) | −0.2 % (p_Holm = 1.0) |
+| Volatilität | −2.5 % (p_Holm = 0.223) | +0.6 % (p_Holm = 1.0) |
 
-- **Forecast Combination Puzzle:** gilt für die Volatilität (gleiche Gewichte oder das beste Modell sind nicht zu schlagen), nicht für den Strom.
+(Mit Wind sind es sechs Haupttests, daher strengere Holm-Korrektur als vorher mit vier.)
+
+- **Forecast Combination Puzzle:** gilt für die Volatilität und für Wind bei h=24 (gleiche Gewichte oder das beste Modell sind nicht zu schlagen), nicht für den Strom und nicht für Wind bei h=1.
 - **Routing vs. Mischen:** Auch beim Strom ist das Gate kaum besser als feste Gewichte. Der Gewinn kommt vom Mischen verschiedener Modelle, nicht davon, je nach Situation umzuschalten.
+
+### Theorie: Bates-Granger (08, Grafik `results/bates_granger.png`)
+
+Bates & Granger (1969): Zwei Prognosen mit Fehlerstreuung σ₁ ≤ σ₂ und Fehlerkorrelation ρ. Mit Gewichten zwischen 0 und 1 schlägt die Mischung die bessere Prognose **nur wenn ρ < σ₁/σ₂**. Für M Experten: min w′Σw (w ≥ 0, Σw = 1), BG-Gewinn = 1 − w′Σw / σ²_best, berechnet auf Log-Fehlern.
+
+- **BG-Gewinn erklärt die Rangfolge:** Spearman mit dem Ex-post-Gewinn **0.66**. Strom h=1 16–22 %, Wind h=1 1–6 %, Volatilität 0–1.4 % (auf Log-MSE, daher grösser als die MAPE-Gewinne).
+- **Volatilität, FMs:** liegen genau auf der Diagonalen ρ ≈ σ-Verhältnis ≈ 0.95–0.99. Gleich gut *und* fast perfekt korreliert, also kein Spielraum.
+- **Strom, FMs:** klar unter der Diagonalen (ρ 0.4–0.9 bei σ-Verhältnis 0.75–1). Ähnlich genau, aber verschiedene Fehler.
+- **Klassische Modelle (HAR, GARCH, SNaive, SeasReg):** divers (ρ 0.3–0.7), aber viel schwächer (σ-Verhältnis 0.3–0.7) und liegen fast exakt auf der Diagonalen. Das ist genau der Fall „Fehler = Fehler des besten FMs + unabhängiges Zusatzrauschen“: optimales Gewicht 0. **Diversität ohne Genauigkeit hilft nicht.** Bei der Volatilität erfüllen nur 8–17 % der klassischen Paare die Bedingung, beim Strom 46 %.
+- **Fazit:** Kombinieren braucht *ähnliche Genauigkeit und niedrige Fehlerkorrelation zugleich*. Die FMs bei der Volatilität haben das Erste, die klassischen Modelle das Zweite, keiner beides.
 
 ### Volatilität BTC/ETH/SOL, Stundendaten (04/05, Pool Chronos + TimesFM)
 
@@ -953,7 +1023,7 @@ QLIKE relativ zum besten Einzelexperten des Pools (negativ = besser):
 | Gate MLP | −0.5 % | +1.3 % |
 
 - Auch mit vier FMs aus drei Architekturen (Transformer, xLSTM, State-Space) bleibt der Gewinn bei der Volatilität unter 2 %.
-- Pool "4 FMs + HAR/GARCH" ist deutlich schlechter (Gleichgewicht +37 % bei h=1). GARCH hat auf diesen Serien ebenfalls einen auffällig hohen Pinball-Loss, den k = 8 nicht kappt. "Auswahl" wählt dort HAR, weil HAR im Training den kleinsten QLIKE hat, auf der Auswertung aber viel schlechter ist.
+- Pool "4 FMs + HAR/GARCH" (neu gerechnet am 01.12.2026 mit korrigiertem EURUSDT-GARCH, siehe offene Punkte) bleibt schlechter als das beste FM, QLIKE Δ vs. bestes FM h=1 / h=24: Gleichgewicht +10.9 / +2.5 % (vorher +36.9 / +10.6 %), Gate linear +3.7 / +2.6 % (vorher +13.6 / +2.5 %), Gate MLP +4.1 / +3.2 %, Statisch +21.1 / +5.6 %, Auswahl +55.5 / +74.1 %. Ein grosser Teil des früheren Rückstands war also der kaputte GARCH-Cache; die Aussage „klassische Modelle helfen bei Volatilität nicht“ bleibt (passt zu Bates-Granger). Statisch gibt bei h=1 weiterhin 54 % HAR, und "Auswahl" wählt HAR bzw. GARCH, weil sie im Training gut sind, auf der Auswertung aber viel schlechter (Regimewechsel, nicht GARCH-Bug). Pools „2 FMs (alt)“ und „4 FMs“ sind exakt unverändert.
 - Ausreisser out-of-sample: BNB h=24 −4 bis −6.5 % gegenüber dem besten FM, weil Statisch und Gate auf Chronos setzen, das für BNB nicht das beste ist. Das ist normales Auswahlrisiko.
 
 ### Stromlast (07, `strom_1h`)
@@ -975,7 +1045,30 @@ MAPE der Einzelexperten (Mittel über DE, FR, IT, ES): h=1 TiRex 0.77 %, FlowSta
 
 ### Windstrom (09, `wind_1h`)
 
-Notebook vorbereitet, Expertenprognosen noch nicht gerechnet (Kaggle, ca. 4–5 h). Hypothese: Fehlerkorrelation zwischen Strom und Volatilität, damit ein dritter Punkt im Diagramm von 08.
+Auf Kaggle gerechnet (26.11.2026). Daten Juli 2024 – Feb. 2026, praktisch keine Stunden mit Erzeugung ≤ 0 (nur FR 39 Lücken-Stunden). Metrik sMAE = |y − ŷ| / mittleres Niveau je Land.
+
+sMAE der Einzelexperten (Mittel über DE, FR, ES, PL):
+
+| | h=1 | h=24 |
+|---|---|---|
+| TiRex | **3.70 %** | 41.67 % |
+| FlowState | 3.91 % | **41.55 %** |
+| TimesFM-2.5 | 4.03 % | 42.31 % |
+| Chronos-2 | 4.21 % | 41.79 % |
+| SeasReg | 5.59 % | 43.05 % |
+| RW (Median) | 5.75 % | 47.9 % |
+| Mittel der letzten 30 Tage | – | 44 – 57 % je Land |
+
+| Pool 4 FMs, sMAE vs. Auswahl | h=1 | h=24 |
+|---|---|---|
+| Gleichgewicht | −0.5 % | −0.2 % |
+| Statisch | −1.5 % (p < 0.001) | −0.2 % (p = 0.80) |
+| Gate linear | −1.4 % (p < 0.001) | −0.2 % (p = 0.81) |
+
+- **h=1 wie Strom, nur kleiner:** Statisch schlägt das beste FM in allen vier Ländern (−1.0 bis −3.2 %, alle p < 0.05). Gewichte TiRex 58 %, FlowState 17 %, Chronos 15 %, TimesFM 10 %. Gate = Statisch, also wieder Mischen statt Routing.
+- **h=24 wie Volatilität:** Alle FMs liegen bei ca. 42 % sMAE und nur wenig unter einer naiven 30-Tage-Mittelwert-Prognose. Ohne Wetterdaten ist Wind einen Tag im Voraus kaum vorhersagbar; alle FMs prognostizieren etwas Ähnliches nahe dem Niveau und irren gemeinsam (Korrelation 0.98, gemeinsamer Fehler 66 %). Statisch setzt 80 % auf TiRex, Kombinieren bringt nichts.
+- SNaive (Wochen-Lag) ist für Wind sinnlos (sMAE > 100 %, Smearing bläht den Mittelwert auf) und bekommt Gewicht 0. Gleichgewicht mit klassischen Modellen im Pool wird dadurch schlecht (h=1 20.6 %).
+- Im Pool "2 FMs (alt)" (Chronos + TimesFM) ist der relative Gewinn bei h=1 grösser (−3 %), weil beide einzeln schwächer sind als TiRex.
 
 ### Frühere Ergebnisse auf Tagesdaten
 
@@ -1032,9 +1125,9 @@ Details und Grafiken: `reports/zwischenstand.html`. Die folgenden Abschnitte bez
 
 ### Nächste Schritte
 
-1. **Wind rechnen (09):** auf Kaggle ausführen, ZIP lokal entpacken, 08 um `wind_1h` (Loss sMAE) in `SETS` und `OOS` erweitern. Vorher prüfen, wie viele Stunden mit Erzeugung ≤ 0 wegfallen.
+1. ~~Wind rechnen (09)~~ erledigt (26.11.2026), in 08 aufgenommen.
 2. **Testperiode öffnen**, sobald die Methode feststeht (`ALLOW_TEST = True` in 04, `EVAL_END = None`; in 06/07/09 `LAST_MONTH`/`LAST_DAY` und `EVAL_END` erweitern). Erst damit gibt es einen echten Out-of-sample-Beleg für das Kernergebnis.
-3. **Mehr Datenpunkte für 08:** weitere Domänen mit positiver Zielgrösse (z.B. Gaspreise, Verkehr), damit die Rangkorrelation −0.76 auf mehr als zwei Domänen beruht.
+3. **Mehr Datenpunkte für 08:** weitere Domänen mit positiver Zielgrösse (z.B. Gaspreise, Verkehr), damit die Rangkorrelation −0.82 auf mehr als drei Domänen beruht.
 4. **Kontamination prüfen:** Hängt die hohe Fehlerkorrelation bei Krypto damit zusammen, dass alle FMs ähnliche Daten im Pretraining gesehen haben? Vergleich mit Serien, die kaum in Trainingskorpora stehen dürften.
 5. **A-priori-Vorhersage:** Lässt sich der Kombinationsgewinn aus der Fehlerkorrelation auf den **Trainingsdaten** vorhersagen (statt ex post)?
 6. **GARCH-Pinball** in `binance_1h_neu` untersuchen (mittlerer Pinball ca. 27 statt ca. 0.7, von k = 8 nicht erfasst).
@@ -1042,16 +1135,19 @@ Details und Grafiken: `reports/zwischenstand.html`. Die folgenden Abschnitte bez
 8. **Gate verfeinern** (nur falls es irgendwo Routing-Signal gibt): Sparse Top-k-Gating (Shazeer et al. 2017), ein Gate über alle Horizonte mit h als Feature, Gewichte pro Quantil.
 9. App: nach einigen Monaten im Logbuch prüfen, ob das Gate live besser ist als «Statisch».
 
-Erledigt: TimesFM-2.5, Walk-Forward, synthetische Daten, Stundendaten mit exogenen Features, weitere FMs (TiRex, FlowState), neue Serien (Gold, EUR/USD, XRP, BNB), zweite Domäne (Strom), Gate ohne Feature Engineering, Korrelation vs. Gewinn, `cap_quantiles`.
+Erledigt: TimesFM-2.5, Walk-Forward, synthetische Daten, Stundendaten mit exogenen Features, weitere FMs (TiRex, FlowState), neue Serien (Gold, EUR/USD, XRP, BNB), zweite Domäne (Strom), dritte Domäne (Wind), Gate ohne Feature Engineering, Korrelation vs. Gewinn, `cap_quantiles`.
 
 ### Offene technische Punkte
 
 - `requirements.txt` vervollständigen (`psutil`, `timesfm`, `tirex-ts`, `granite-tsfm`, `uni2ts`, `gluonts`). `arch`, `scipy`, `requests`, `tqdm` und `jupyter` sind ergänzt.
-- Die Markdown-Zellen in `08_correlation_vs_win.ipynb` nennen teilweise noch Zahlen von **vor** `cap_quantiles` (z.B. Volatilität −0.7 % / +0.8 % im Haupttest). Die Code-Ausgaben sind aktuell.
+- Die Markdown-Zellen in `08_correlation_vs_win.ipynb` nennen teilweise noch alte Zahlen (Haupttest: Volatilität −0.7 % / +0.8 %, Strom h=24 p = 0.024; Diagnose-Zelle mit Loss ~10¹¹). Die Code-Ausgaben und die Abschnitte zu Wind sind aktuell.
+- `09_wind.ipynb` (Stand Kaggle-Lauf): eigene lokale `cap_quantiles`, die den Mittelwert für **alle** Zeilen neu aus den Quantilen rechnet (FMs unverändert, RW/SNaive leicht anders als mit `pipeline.common.cap_quantiles`); die Kaggle-Export-Zelle (ZIP) fehlt; im Notebook sind keine Outputs gespeichert.
+- `results/runs/binance_1h_walkforward/coef 2.parquet` ist eine versehentliche Kopie von `coef.parquet`.
 - `src/results/runs/binance_1h_walkforward/forecasts.parquet` ist ca. 60 MB (GitHub warnt ab 50 MB). Langfristig in `.gitignore` oder Git LFS.
 - ~~Dokumentieren, welche Chronos-2-Variante die gespeicherten Prognosen erzeugt hat~~ (erledigt: `chronos-2-small`, siehe `results/chronos_check.json`).
 - ~~`CHRONOS_MODEL` fest auf `amazon/chronos-2` setzen~~ (erledigt: `02_experten` unterscheidet `Chronos-2-full` und `Chronos-2` explizit).
 - Modellversionen festhalten: Chronos-2, TimesFM-2.5 und Moirai-2.0 sind neuere Generationen als die in den Originalpapern evaluierten.
+- **GARCH auf EURUSDT (`binance_1h_neu`):** Die gecachten Prognosen explodieren in zwei Phasen (Jan. 2025 und 07.02.2026: Median-Prognose ~326 statt ~6·10⁻⁷, 24 Eval-Stunden mit |log-Fehler| > 5), R² −11 (h=1) / −15 (h=24). Mit dem aktuellen Code neu gerechnet (20 s, CPU) gibt es keine Explosionen mehr (R² −0.8 / −5, QLIKE h=1 0.67 → 0.41); 93 % der Zeilen weichen ab, der Cache stammt also aus einem anderen Code- oder Datenstand. GARCH bleibt auf EURUSDT trotzdem schwach (10 % der Stunden ohne Kursänderung, Fit am IGARCH-Rand α+β = 1). Am 01.12.2026 lokal ersetzt (`src/results/forecasts/binance_1h_neu/EURUSDT__GARCH.parquet`, gitignored: Teammitglieder müssen die Datei übernehmen oder GARCH für EURUSDT selbst neu rechnen). 08 ist damit neu gelaufen. 06 ist am 01.12.2026 damit neu gelaufen (Zahlen oben bei 06). **Die Outputs von 10 beruhen noch auf dem alten Cache** (Teammitglied muss die neue Datei übernehmen und 10 neu laufen lassen).
 
 ---
 
@@ -1064,10 +1160,10 @@ Erledigt: TimesFM-2.5, Walk-Forward, synthetische Daten, Stundendaten mit exogen
 | **Mixture of Experts (MoE)** | Architektur, bei der ein Gate mehrere Experten kombiniert |
 | **Foundation Model** | grosses, auf vielen Zeitreihen vortrainiertes Modell, das ohne weiteres Training (zero-shot) prognostiziert |
 | **Zero-shot** | Prognose ohne Training auf den Zieldaten |
-| **Ursprung (origin)** | letzter bekannter Tag einer Prognose |
-| **Horizont (h)** | wie viele Tage voraus prognostiziert wird |
-| **RV** | realisierte Varianz: Summe der quadrierten 5-Minuten-Renditen eines Tages |
-| **Quantil** | Wert, unter dem die RV mit einer bestimmten Wahrscheinlichkeit liegt |
+| **Ursprung (origin)** | letzter bekannter Zeitpunkt einer Prognose (bei Stundendaten: Stunde) |
+| **Horizont (h)** | wie viele Zeitschritte voraus prognostiziert wird (h = 1 und 24 Stunden; Tagesdaten: 1 und 5 Tage) |
+| **RV** | realisierte Varianz: Summe der quadrierten 1-Minuten-Renditen einer Stunde (Tagesdaten: 5-Minuten-Renditen eines Tages) |
+| **Quantil** | Wert, unter dem die Zielgrösse mit einer bestimmten Wahrscheinlichkeit liegt |
 | **Softmax** | wandelt Scores in positive Gewichte mit Summe 1 um |
 | **L-BFGS** | Optimierungsverfahren, das alle Daten gleichzeitig verwendet (full-batch) |
 | **λ (Lambda)** | Stärke der Regularisierung: hält das Gate nahe an statischen Gewichten |
@@ -1075,7 +1171,8 @@ Erledigt: TimesFM-2.5, Walk-Forward, synthetische Daten, Stundendaten mit exogen
 | **Kontamination** | ein Foundation Model hat die Evaluationsdaten im Pretraining gesehen |
 | **Forecast Combination Puzzle** | empirischer Befund (Stock & Watson 2004, Timmermann 2006): einfache gleiche Gewichte schlagen geschätzte Gewichte oft |
 | **sMAE** | skalierter MAE, \|y − ŷ\| / mittleres Niveau; Metrik für Windstrom (robust bei Werten nahe 0) |
-| **Oracle** | wählt rückblickend jeden Tag den besten Experten; theoretische Obergrenze |
+| **Oracle** | wählt rückblickend zu jedem Zeitpunkt den besten Experten; theoretische Obergrenze |
+| **Gemeinsamer / modellspezifischer Fehler** | Zerlegung in 08: Fehler des FM-Mittels (alle irren gleich) vs. Abweichung jedes FMs vom Mittel. Kombinieren verkleinert nur den modellspezifischen Teil |
 | **Fehlerkorrelation** | wie stark zwei Experten gleichzeitig in dieselbe Richtung danebenliegen; hoch = wenig Nutzen in der Kombination |
 | **Kovariate** | zusätzliche Zeitreihe, die ein Modell neben der Zielgrösse sieht (z.B. implizite Vola, Volumen) |
 
@@ -1084,6 +1181,7 @@ Erledigt: TimesFM-2.5, Walk-Forward, synthetische Daten, Stundendaten mit exogen
 - Corsi (2009): A Simple Approximate Long-Memory Model of Realized Volatility (HAR)
 - Bollerslev (1986): Generalized Autoregressive Conditional Heteroskedasticity (GARCH)
 - Patton (2011): Volatility Forecast Comparison Using Imperfect Volatility Proxies (QLIKE)
+- Bates & Granger (1969): The Combination of Forecasts (Bedingung ρ < σ₁/σ₂, optimale Gewichte)
 - Duan (1983): Smearing Estimate (Rücktransformation aus Logs)
 - Diebold & Mariano (1995): Comparing Predictive Accuracy
 - Shazeer et al. (2017): Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer

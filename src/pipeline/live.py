@@ -26,6 +26,7 @@ from . import experts as ex
 from . import features as F
 
 STATIC, GATE = "Statisch", "Gating linear"
+CAP_K = 8.0    # wie in 03/05: absurde FM-Quantile (Chronos-2, TiRex) begrenzen, siehe common.cap_quantiles
 
 
 @dataclass
@@ -158,6 +159,8 @@ def latest(st, sid, model, origin):
     if df is None:
         return None
     df = df[df["origin"] == origin]
+    if not df.empty:
+        df = C.cap_quantiles(df, k=CAP_K)
     if df.empty or not set(C.HORIZONS) <= set(df["h"]):
         return None
     return {int(r["h"]): (float(r["mean"]), r[C.QCOLS].to_numpy(float)) for _, r in df.iterrows()}
@@ -167,7 +170,7 @@ def latest(st, sid, model, origin):
 # 2. Panels
 # =====================================================================================
 def assemble(st):
-    """Prognosen des Pools: Forschung (results/) + Live (data/live/forecasts/), ohne Doppel."""
+    """Prognosen des Pools: Forschung (results/) + Live (data/live/forecasts/), ohne Doppel, Quantile gekappt."""
     parts = []
     for sid in st.sids:
         for m in st.pool:
@@ -181,7 +184,7 @@ def assemble(st):
     fc["origin"] = pd.to_datetime(fc["origin"])
     fc["target_date"] = pd.to_datetime(fc["target_date"])
     fc = fc.sort_values("_src").drop_duplicates(["sid", "model", "h", "origin"], keep="first")
-    return fc.drop(columns="_src").reset_index(drop=True)
+    return C.cap_quantiles(fc.drop(columns="_src").reset_index(drop=True), k=CAP_K)
 
 
 def build_panels(st, daily):
@@ -210,7 +213,7 @@ def train_month(st, P, month):
                         st.train_start, st.window_days, exclude=test_mask(st, P))
     if fold.train.sum() == 0:
         raise ValueError(f"Keine Trainingsdaten für {month:%m.%Y}, h={P.h}")
-    out = {"month": month, "h": P.h, "pool": list(st.pool), "features": st.feature_cfg.to_dict(),
+    out = {"month": month, "h": P.h, "pool": list(st.pool), "features": st.feature_cfg.to_dict(), "cap_k": CAP_K,
            "trained_at": pd.Timestamp.now(tz="UTC").tz_localize(None), "combiners": {}, "info": {}}
     td = P.td[fold.train]
     for m in methods(st):
@@ -230,7 +233,9 @@ def get_month_model(st, P, month):
     if path.exists():
         with open(path, "rb") as f:
             mod = pickle.load(f)
-        if mod["pool"] == list(st.pool) and mod["features"] == st.feature_cfg.to_dict():
+        # Modelle ohne passenden Quantil-Cap (vor 23.11.2026 trainiert) werden neu trainiert
+        if (mod["pool"] == list(st.pool) and mod["features"] == st.feature_cfg.to_dict()
+                and mod.get("cap_k") == CAP_K):
             return mod, False
     mod = train_month(st, P, month)
     st.model_dir.mkdir(parents=True, exist_ok=True)
