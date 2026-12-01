@@ -133,27 +133,76 @@ class GARCH(Expert):
             warnings.simplefilter("ignore")
             return self._forecast(s, origins)
 
+    # Plausibilitätsgrenzen. Hintergrund: Auf EURUSDT (viele Stunden ohne Kursänderung, Fit am
+    # IGARCH-Rand) lieferte der Optimizer je nach arch/scipy-Version vereinzelt unsinnige Parameter;
+    # die Prognose lag dann um e^8 bis e^21 daneben, und der Warmstart vererbte den Fehler über Wochen.
+    MAX_PERSIST = 1 + 1e-6      # alpha + beta <= 1 (arch-Grenze; stündlich oft genau 1 = IGARCH, das ist normal)
+    MAX_JUMP = 6.0              # |log sigma²-Prognose - Median der In-Sample-log-sigma²| <= 6 (Faktor ~400)
+
+    def _ok(self, res, horizon, strict=True):
+        # Fit/Parameter brauchbar? Gibt (sig2_in, sig2_fc) in Prozent² zurück oder None.
+        # strict=False (feste, schon geprüfte Parameter): Sprung nicht verwerfen, nur begrenzen.
+        p = np.asarray(res.params, float)
+        names = list(res.params.index)
+        if not np.all(np.isfinite(p)):
+            return None
+        a, b, w = res.params.get("alpha[1]", np.nan), res.params.get("beta[1]", np.nan), res.params.get("omega", np.nan)
+        if not (w > 0 and a >= 0 and b >= 0 and a + b <= self.MAX_PERSIST):
+            return None
+        if "nu" in names and not res.params["nu"] > 2:
+            return None
+        sig2_in = np.asarray(res.conditional_volatility, float) ** 2
+        sig2_fc = res.forecast(horizon=horizon, reindex=False).variance.to_numpy()[-1]
+        if not (np.all(np.isfinite(sig2_in)) and np.all(sig2_in > 0) and np.all(np.isfinite(sig2_fc))
+                and np.all(sig2_fc > 0)):
+            return None
+        med = np.median(np.log(sig2_in))
+        if np.abs(np.log(sig2_fc) - med).max() > self.MAX_JUMP:
+            if strict:
+                return None
+            sig2_fc = np.exp(np.clip(np.log(sig2_fc), med - self.MAX_JUMP, med + self.MAX_JUMP))
+        return sig2_in, sig2_fc
+
+    def _fit(self, am, start):
+        try:
+            return am.fit(disp="off", show_warning=False, starting_values=start)
+        except Exception:
+            return None
+
     def _forecast(self, s, origins):
         from arch import arch_model
         y_all = 100 * s.ret                      # Prozent-Renditen für eine stabile Optimierung
+        H = max(C.HORIZONS)
         mean, q = self._alloc(len(origins))
-        params = None
+        params = None                            # letzte geprüfte Parameter
+        self.n_rejected = 0
         for i, t in enumerate(origins):
             lo = max(0, t - C.EST_WINDOW + 1)
             am = arch_model(y_all[lo: t + 1], mean="Constant", vol="GARCH", p=1, q=1,
                             dist=self.dist, rescale=False)
-            res = None
+            out = None
             if params is None or i % self.refit_every == 0:
-                try:
-                    res = am.fit(disp="off", show_warning=False,
-                                 starting_values=None if params is None else params.to_numpy())
-                    params = res.params
-                except Exception:
-                    res = None
-            if res is None:                        # zwischen Refits: alte Parameter auf neue Daten
-                res = am.fix(params)
-            sig2_in = np.asarray(res.conditional_volatility) ** 2 / 1e4
-            sig2_fc = res.forecast(horizon=max(C.HORIZONS), reindex=False).variance.to_numpy()[-1] / 1e4
+                # Kandidaten: Warmstart, Kaltstart, bisherige Parameter. Gewinner = höchste Log-Likelihood
+                # unter den plausiblen. Ein Optimizer, der (versionsabhängig) in einem schlechten
+                # Optimum landet, verliert so gegen den anderen Start oder die alten Parameter.
+                cands = [self._fit(am, None)]
+                if params is not None:
+                    cands += [self._fit(am, params.to_numpy()), am.fix(params)]
+                best = -np.inf
+                for res in cands:
+                    if res is None or not np.isfinite(res.loglikelihood) or res.loglikelihood <= best:
+                        continue
+                    chk = self._ok(res, H)
+                    if chk is not None:
+                        best, out, params = res.loglikelihood, chk, res.params
+                if out is None:
+                    self.n_rejected += 1
+            if out is None and params is not None:     # zwischen Refits oder Refit verworfen
+                out = self._ok(am.fix(params), H, strict=False)
+            if out is None:                            # nichts Brauchbares: EWMA-artige Notlösung
+                v = np.var(y_all[lo: t + 1]) + 1e-12
+                out = np.full(t + 1 - lo, v), np.full(H, v)
+            sig2_in, sig2_fc = out[0] / 1e4, out[1] / 1e4
             resid = s.logrv[lo: t + 1] - np.log(sig2_in)
             for j, h in enumerate(C.HORIZONS):
                 mean[i, j], q[i, j] = dist_from_log_resid(np.log(sig2_fc[h - 1]), resid)
