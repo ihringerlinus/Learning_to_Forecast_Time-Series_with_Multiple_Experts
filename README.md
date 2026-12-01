@@ -989,6 +989,25 @@ Bates & Granger (1969): Zwei Prognosen mit Fehlerstreuung σ₁ ≤ σ₂ und Fe
 - **Klassische Modelle (HAR, GARCH, SNaive, SeasReg):** divers (ρ 0.3–0.7), aber viel schwächer (σ-Verhältnis 0.3–0.7) und liegen fast exakt auf der Diagonalen. Das ist genau der Fall „Fehler = Fehler des besten FMs + unabhängiges Zusatzrauschen“: optimales Gewicht 0. **Diversität ohne Genauigkeit hilft nicht.** Bei der Volatilität erfüllen nur 8–17 % der klassischen Paare die Bedingung, beim Strom 46 %.
 - **Fazit:** Kombinieren braucht *ähnliche Genauigkeit und niedrige Fehlerkorrelation zugleich*. Die FMs bei der Volatilität haben das Erste, die klassischen Modelle das Zweite, keiner beides.
 
+### Warum scheitert Kombinieren bei Volatilität? (Notebook 10, Kaggle-Lauf 01.12.2026)
+
+Sechs Experimente auf PAXG/EURUSDT/XRP/BNB, gemessen jeweils als FM-Fehlerkorrelation, modellspezifischer Fehleranteil und Ex-post-Gewinn fester Gewichte (4 FMs, Mittel über Serien; h=1 / h=24).
+
+| Experiment | Korrelation | modellspez. % | Ex-post-Gewinn % | Aussage |
+|---|---|---|---|---|
+| Basis: stündliche RV, QLIKE | 0.97 / 0.95 | 2.7 / 4.8 | 0.7 / 0.9 | Referenz |
+| A Schockstunden (8 % der Stunden, 37/54 % des QLIKE) | 0.96 / 0.95 | 4.2 / 6.0 | 0.1 / 0.6 | auch ruhige Stunden: Korrelation 0.97 → Schocks sind nicht die Ursache |
+| B Handelsvolumen statt RV (sMAE) | 0.98 / 0.96 | 2.2 / 4.1 | 0.0 / 0.2 | trotz Tagesmuster kein Gewinn → nicht nur die Zielgrösse RV |
+| C Tages-RV statt Stunden-RV (h = 1 Tag) | 0.85 | 14.2 | 5.6 | Mitteln über 24 h senkt die Korrelation → mehr Gewinnpotenzial (nur ~120 Testtage) |
+| D andere Verlustfunktion (MSE log, sMAE) | 0.97 / 0.95 | 2.7 / 4.8 | ≤ 0.5 | Verlustfunktion ist nicht die Ursache |
+| E Chronos-2 mit Kovariaten (+r2, +cov) | 0.96 / 0.94 | 3.2 / 5.6 | 1.5 / 1.6 | Chronos ±4 % pro Serie, im Mittel ~1 % besser; Korrelation kaum tiefer |
+| F Simulation HAR-Prozess, Sprungrate λ = 0 … 0.03 | 0.98–0.99 | 1.3–1.8 | 0.45 → 0 | schon **ohne** Sprünge Korrelation 0.99 |
+
+- **Kernaussage:** Weder Schocks/Sprünge (A, F), noch Verlustfunktion (D), noch fehlende Zusatzinformation (E) erklären die hohe FM-Korrelation. Entscheidend ist, wie viel vorhersagbare Struktur über das Rauschen hinaus existiert: Bei einem einfachen HAR-Prozess (F) finden alle FMs dieselbe optimale Prognose, der Rest ist unvorhersagbares Rauschen, das alle gleich trifft (passt zu 11: 1−R² vs. Gewinn −0.74). Aggregation (C) reduziert das Rauschen und macht die FMs unterschiedlicher.
+- **B mit Vorsicht:** B rechnet mit sMAE, damit ist auch der Volatilitäts-Gewinn ~0. Ein Vergleich auf QLIKE/Log-MSE wäre sauberer.
+- **Mit HAR/GARCH** ist der modellspezifische Anteil 28–37 %, feste Gewichte verlieren out-of-sample aber stark (v.a. EURUSDT: HAR/GARCH 3–10× schlechterer QLIKE als Chronos, im Training gut → Regimewechsel). Werte mit korrigiertem EURUSDT-GARCH.
+- Übersicht über alle Experimente: Spearman(modellspez. Anteil, Ex-post-Gewinn) = 0.51 (`results/warum_uebersicht.png`).
+
 ### Volatilität BTC/ETH/SOL, Stundendaten (04/05, Pool Chronos + TimesFM)
 
 rel. QLIKE gegenüber dem Random Walk (< 1 = besser):
